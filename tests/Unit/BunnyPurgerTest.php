@@ -7,6 +7,7 @@ use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
 use GuzzleHttp\Psr7\Response;
+use Noo\CraftBlitzBunnyPurge\BunnyPurgeJob;
 use Noo\CraftBlitzBunnyPurge\BunnyPurger;
 use Noo\CraftBlitzBunnyPurge\HttpGenerator;
 use Noo\CraftBlitzBunnyPurge\Plugin;
@@ -108,10 +109,10 @@ it('does not transfer a queued retry attempt to an unattempted batch', function(
     $this->http->append(new Response(503), new Response(200), new Response(503), new Response(200));
     $run = fn($work) => $this->purger->resumeBunnyPurge($work, static function() {});
     $run(['urls' => $urls, 'attempt' => 0, 'tail' => []]);
-    $run($this->jobs[0]->job->siteUris);
-    $run($this->jobs[1]->job->siteUris);
-    $run($this->jobs[2]->job->siteUris);
-    expect(array_map(fn($e) => $e->job->siteUris, $this->jobs))->toBe([
+    $run($this->jobs[0]->job->work);
+    $run($this->jobs[1]->job->work);
+    $run($this->jobs[2]->job->work);
+    expect(array_map(fn($e) => $e->job->work, $this->jobs))->toBe([
         ['urls' => [$urls[0]], 'attempt' => 1, 'tail' => [$urls[1]]],
         ['urls' => [$urls[1]], 'attempt' => 0, 'tail' => []],
         ['urls' => [$urls[1]], 'attempt' => 1, 'tail' => []],
@@ -128,29 +129,43 @@ it('stops on permanent and exhausted failures without reporting completion', fun
     expect($run)->toThrow(PurgeException::class)->and($counts)->toBe([0])->and($this->jobs)->toBeEmpty();
 })->with([[401, 0], [429, 1], [503, 1]]);
 
+it('queues continuations that resume through the selected Bunny purger', function() {
+    $this->http->append(new Response(429), new Response(200));
+    $this->purger->resumeBunnyPurge(['urls' => ['https://example.test/a'], 'attempt' => 0, 'tail' => []], static function() {});
+    $job = unserialize(serialize($this->jobs[0]->job));
+    expect($job)->toBeInstanceOf(BunnyPurgeJob::class)->and($job->work)->toBe(['urls' => ['https://example.test/a'], 'attempt' => 1, 'tail' => []]);
+    Blitz::$plugin->set('cachePurger', $this->purger);
+    $job->execute(Blitz::$plugin->queue);
+    expect($this->requests)->toHaveCount(2)->and($this->jobs)->toHaveCount(1);
+});
+
 it('lets Blitz release pending continuations but not reserved or unrelated jobs', function() {
     $this->http->append(new Response(429));
     $this->purger->resumeBunnyPurge(['urls' => ['https://example.test/a'], 'attempt' => 0, 'tail' => []], static function() {});
     $job = $this->jobs[0]->job;
-    expect($job)->toBeInstanceOf(DriverJob::class)->and($job->driverMethod)->toBe('resumeBunnyPurge');
+    $other = new DriverJob(['driverId' => CacheGeneratorHelper::DRIVER_ID, 'driverMethod' => 'generateUrisWithProgress']);
     $socket = getenv('BUNNY_TEST_MYSQL_SOCKET');
     if (!$socket) {
         throw new RuntimeException('Run the suite with: bash scripts/with-test-mysql.sh vendor/bin/pest');
     }
+    // Blitz clears its shared pending-URL tables before releasing jobs.
     $db = new Connection(['dsn' => "mysql:unix_socket={$socket};dbname=bunny_queue_test", 'username' => 'root']);
-    $db->createCommand('CREATE TEMPORARY TABLE queue (id INT, job LONGBLOB, dateReserved INT)')->execute();
-    $other = clone $job;
-    $other->driverId = 'cacheGenerator';
-    $insert = $db->createCommand('INSERT INTO queue (id,job,dateReserved) VALUES (:id,:job,:reserved)');
-    foreach ([[1, $job, null], [2, $job, 123], [3, $other, null]] as [$id, $payload, $reserved]) {
-        $insert->bindValues([':id' => $id, ':job' => serialize($payload), ':reserved' => $reserved])->execute();
-    }
-    $queue = $this->getMockBuilder(\craft\queue\Queue::class)->disableOriginalConstructor()->onlyMethods(['release'])->getMock();
-    $queue->tableName = 'queue';
+    $db->createCommand('CREATE TEMPORARY TABLE blitz_queuesiteuris (id INT)')->execute();
+    $db->createCommand('CREATE TEMPORARY TABLE blitz_driverqueue (siteUriId INT, driverId VARCHAR(255), driverMethod VARCHAR(255))')->execute();
+    $jobs = [1 => [$job, 'pending'], 2 => [$job, 'reserved'], 3 => [$other, 'pending']];
+    $status = fn(string $name) => $name === 'reserved' ? \craft\queue\Queue::STATUS_RESERVED : \craft\queue\Queue::STATUS_WAITING;
+    $queue = $this->getMockBuilder(\craft\queue\Queue::class)->disableOriginalConstructor()->onlyMethods(['getJobInfo', 'getJobDetails', 'release'])->getMock();
+    // The job list does not show the reservation, which a worker can take in the meantime.
+    $queue->method('getJobInfo')->willReturn(array_map(fn($id) => ['id' => (string) $id, 'status' => \craft\queue\Queue::STATUS_WAITING], array_keys($jobs)));
+    $queue->method('getJobDetails')->willReturnCallback(fn(string $id) => ['job' => unserialize(serialize($jobs[$id][0])), 'status' => $status($jobs[$id][1])]);
     $queue->expects($this->once())->method('release')->with('1');
-    $app = $this->getMockBuilder(\craft\console\Application::class)->disableOriginalConstructor()->onlyMethods(['getQueue', 'getDb'])->getMock();
+    $mutex = $this->createMock(\yii\mutex\Mutex::class);
+    $mutex->method('acquire')->willReturn(true);
+    $app = $this->getMockBuilder(\craft\console\Application::class)->disableOriginalConstructor()->onlyMethods(['getQueue', 'getDb', 'getMutex'])->getMock();
     $app->method('getQueue')->willReturn($queue);
     $app->method('getDb')->willReturn($db);
+    $app->method('getMutex')->willReturn($mutex);
+    Blitz::$plugin->queue = $queue;
     Craft::$app = $app;
     try {
         CachePurgerHelper::releasePurgerJobs();
@@ -165,9 +180,12 @@ it('registers the distinct generator and prevents Blitz from retrying a terminal
         $types = new RegisterComponentTypesEvent();
         Event::trigger(CacheGeneratorHelper::class, CacheGeneratorHelper::EVENT_REGISTER_GENERATOR_TYPES, $types);
         expect($types->types)->toContain(HttpGenerator::class)->and(HttpGenerator::displayName())->toBe('Bunny HTTP Generator');
-        $event = new ExecEvent(['job' => new DriverJob(['driverId' => CachePurgerHelper::DRIVER_ID]), 'retry' => true, 'error' => new PurgeException('terminal')]);
+        $event = new ExecEvent(['job' => new BunnyPurgeJob(), 'retry' => true, 'error' => new PurgeException('terminal')]);
         Blitz::$plugin->queue->trigger(Queue::EVENT_AFTER_ERROR, $event);
         expect($event->retry)->toBeFalse();
+        $event = new ExecEvent(['job' => new BunnyPurgeJob(), 'retry' => true, 'error' => new RuntimeException('transient')]);
+        Blitz::$plugin->queue->trigger(Queue::EVENT_AFTER_ERROR, $event);
+        expect($event->retry)->toBeTrue();
     } finally {
         Event::off(CacheGeneratorHelper::class, CacheGeneratorHelper::EVENT_REGISTER_GENERATOR_TYPES);
         Event::off(CachePurgerHelper::class, CachePurgerHelper::EVENT_REGISTER_PURGER_TYPES);
