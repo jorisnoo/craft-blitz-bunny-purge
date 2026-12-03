@@ -16,9 +16,7 @@ use GuzzleHttp\Psr7\Uri;
 use putyourlightson\blitz\Blitz;
 use putyourlightson\blitz\drivers\purgers\BaseCachePurger;
 use putyourlightson\blitz\events\RefreshCacheEvent;
-use putyourlightson\blitz\helpers\CachePurgerHelper;
 use putyourlightson\blitz\helpers\SiteUriHelper;
-use putyourlightson\blitz\jobs\DriverJob;
 use yii\log\Logger;
 
 class BunnyPurger extends BaseCachePurger
@@ -131,7 +129,7 @@ class BunnyPurger extends BaseCachePurger
         $this->runBatches($urls, $setProgressHandler, false);
     }
 
-    /** Called by Blitz's cancellable purger DriverJob. */
+    /** Called by BunnyPurgeJob. */
     public function resumeBunnyPurge(array $work, callable $setProgressHandler): void
     {
         $this->runBatches($work['urls'], $setProgressHandler, true, $work['attempt'], $work['tail']);
@@ -358,11 +356,8 @@ class BunnyPurger extends BaseCachePurger
     private function queuePurgeJob(array $urls, int $delay = 0, int $attempt = 0, array $tail = []): void
     {
         Queue::push(
-            job: new DriverJob([
-                'driverId' => CachePurgerHelper::DRIVER_ID,
-                'driverMethod' => 'resumeBunnyPurge',
-                'siteUris' => ['urls' => $urls, 'attempt' => $attempt, 'tail' => $tail],
-                'description' => Craft::t('blitz', 'Purging Blitz cache'),
+            job: new BunnyPurgeJob([
+                'work' => ['urls' => $urls, 'attempt' => $attempt, 'tail' => $tail],
             ]),
             priority: Blitz::$plugin->settings->driverJobPriority,
             delay: $delay > 0 ? $delay : null,

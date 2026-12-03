@@ -7,7 +7,6 @@ use craft\events\RegisterComponentTypesEvent;
 use putyourlightson\blitz\helpers\CacheGeneratorHelper;
 use putyourlightson\blitz\helpers\CachePurgerHelper;
 use craft\base\Event;
-use putyourlightson\blitz\jobs\DriverJob;
 use yii\queue\ExecEvent;
 use yii\queue\Queue;
 
@@ -33,11 +32,10 @@ class Plugin extends BasePlugin
             }
         );
 
-        // Blitz cancels native purger jobs on refresh. Its default retry policy
-        // must not replay our terminal failures, including exhausted retries.
+        // Blitz's default retry policy must not replay our terminal failures,
+        // including exhausted retries.
         Event::on(Queue::class, Queue::EVENT_AFTER_ERROR, static function(ExecEvent $event) {
-            if ($event->job instanceof DriverJob && $event->job->driverId === CachePurgerHelper::DRIVER_ID
-                && $event->error instanceof PurgeException) {
+            if ($event->job instanceof BunnyPurgeJob && $event->error instanceof PurgeException) {
                 $event->retry = false;
             }
         });

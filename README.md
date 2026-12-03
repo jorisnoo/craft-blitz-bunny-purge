@@ -16,7 +16,7 @@ When Blitz invalidates cached content, this purger automatically sends purge req
 ## Requirements
 
 - Craft CMS 5.0+
-- Blitz 5.0+
+- Blitz 5.16+
 - PHP 8.2+
 
 ## Installation

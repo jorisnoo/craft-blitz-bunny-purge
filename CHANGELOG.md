@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.0] - 2026-12-03
+
+### Breaking
+
+- Requires Blitz 5.16 or later.
+
+### Fixed
+
+- Queued purges work with Blitz 5.16, which removed the payload from its driver jobs. Purges failed with “Setting unknown property: putyourlightson\blitz\jobs\DriverJob::siteUris”, which also failed every cache refresh. Queued purges and their retries now run in their own job, which Blitz still releases when it cancels pending purges. Purge jobs queued by version 1.1 under Blitz 5.16 do nothing; retry failed refresh jobs after updating.
+
 ## [1.1.1] - 2026-11-19
 
 ### Fixed

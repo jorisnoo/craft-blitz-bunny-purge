@@ -29,7 +29,7 @@
     "require": {
         "php": "^8.2",
         "craftcms/cms": "^5.0",
-        "putyourlightson/craft-blitz": "^5.0"
+        "putyourlightson/craft-blitz": "^5.16"
     },
     "require-dev": {
         "craftcms/phpstan": "dev-main",
