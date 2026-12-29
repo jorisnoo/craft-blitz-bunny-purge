@@ -169,11 +169,12 @@ class BunnyPurger extends BaseCachePurger
         try {
             $this->runBatches($urls, $setProgressHandler, true);
         } catch (PurgeException $exception) {
-            // The purge job fails with the same error, where the queue shows it.
+            // The purge job repeats only the failed request, so the queue shows
+            // the failure and can retry it once the cause is fixed.
             Blitz::$plugin->log('Bunny CDN purge failed; passing it to a purge job. {error}', [
                 'error' => $exception->getMessage(),
             ], Logger::LEVEL_WARNING);
-            $this->queuePurgeJob($exception->batch->urls ?? $urls, failure: $exception);
+            $this->queuePurgeJob($exception->batch->urls ?? $urls, $exception->retryAfter);
         }
     }
 
@@ -480,13 +481,11 @@ class BunnyPurger extends BaseCachePurger
     /**
      * @param string[] $urls
      */
-    private function queuePurgeJob(array $urls, int $delay = 0, int $attempt = 0, array $tail = [], ?PurgeException $failure = null): void
+    private function queuePurgeJob(array $urls, int $delay = 0, int $attempt = 0, array $tail = []): void
     {
         Queue::push(
             job: new BunnyPurgeJob([
                 'work' => ['urls' => $urls, 'attempt' => $attempt, 'tail' => $tail],
-                // Never serialize the previous HTTP exception and its request headers.
-                'failure' => $failure === null ? null : ['message' => $failure->getMessage(), 'code' => $failure->getCode()],
             ]),
             priority: Blitz::$plugin->settings->driverJobPriority,
             delay: $delay > 0 ? $delay : null,

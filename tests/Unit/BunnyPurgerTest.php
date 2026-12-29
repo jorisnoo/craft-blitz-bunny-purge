@@ -232,7 +232,11 @@ it('respects an early failure when the same refresh queues changed and dependent
     Blitz::$plugin->set('cacheTags', $tags);
     $data = new RefreshDataModel();
     $data->addElementId(Entry::class, 1);
-    $this->http->append(new Response($status, ['Retry-After' => '120']), ...array_fill(0, 4, new Response(200)));
+    $this->http->append(new Response($status, ['Retry-After' => '120']));
+    if ($status === 400) {
+        $this->http->append(new Response(400));
+    }
+    $this->http->append(...array_fill(0, 4, new Response(200)));
     $sent = fn() => array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'][0], $this->requests);
     $queue = Blitz::$plugin->queue;
     Craft::$app = ($this->craftApp)($db);
@@ -242,31 +246,26 @@ it('respects an early failure when the same refresh queues changed and dependent
             expect($this->jobs)->toHaveCount(2)
                 ->and(fn() => $this->jobs[0]->job->execute($queue))->toThrow(PurgeException::class, 'status 400');
             $this->jobs[1]->job->execute($queue);
-            expect($sent())->toBe([$changed, $related, $otherBucket]);
+            expect($sent())->toBe([$changed, $changed, $related, $otherBucket]);
             return;
         }
-        expect(array_column($this->jobs, 'delay'))->toBe([$attempts === 1 ? 0 : 120, 113, 0])
+        expect(array_column($this->jobs, 'delay'))->toBe([120, 113, 0])
             ->and($this->purger->waits)->toBeEmpty();
         $this->jobs[2]->job->execute($queue);
         expect($sent())->toBe([$changed, $otherBucket]);
-        if ($attempts === 1) {
-            expect(fn() => $this->jobs[0]->job->execute($queue))->toThrow(PurgeException::class, 'gave up');
-        }
         $this->purger->time = 120;
-        if ($attempts > 1) {
-            $this->jobs[0]->job->execute($queue);
-        }
+        $this->jobs[0]->job->execute($queue);
         unserialize(serialize($this->jobs[1]->job))->execute($queue);
         expect($this->jobs[3]->job)->toBeInstanceOf(DriverJob::class);
         $this->jobs[3]->job->execute($queue);
-        expect($sent())->toBe($attempts === 1 ? [$changed, $otherBucket, $related] : [$changed, $otherBucket, $changed, $related])
+        expect($sent())->toBe([$changed, $otherBucket, $changed, $related])
             ->and($this->jobs)->toHaveCount(4);
     } finally {
         Craft::$app = null;
     }
 })->with([[429, 2, ''], [429, 2, '/'], [429, 1, ''], [400, 2, '']]);
 
-it('passes a failure inside another queue job on to a purge job that reports it', function(?string $apiKey, array $responses) {
+it('passes a failure inside another queue job on to a purge job that reports it and purges the pages when retried', function(?string $apiKey, array $responses) {
     $this->purger->apiKey = $apiKey;
     $this->http->append(...$responses);
     $urls = ['https://example.test/a', 'https://example.test/b'];
@@ -282,13 +281,23 @@ it('passes a failure inside another queue job on to a purge job that reports it'
     expect(array_map(fn($e) => [$e->delay, $e->job->work], $this->jobs))->toBe([[0, ['urls' => $failed, 'attempt' => 0, 'tail' => []]]])
         ->and($this->purger->waits)->toBeEmpty();
     Blitz::$plugin->set('cachePurger', $this->purger);
-    expect(fn() => $this->jobs[0]->job->execute(Blitz::$plugin->queue))->toThrow(PurgeException::class)->and($this->jobs)->toHaveCount(1);
+    // Craft retries a failed job by running its stored payload again.
+    $payload = serialize($this->jobs[0]->job);
+    expect(fn() => unserialize($payload)->execute(Blitz::$plugin->queue))->toThrow(PurgeException::class)->and($this->jobs)->toHaveCount(1);
+    $this->purger->apiKey = 'corrected';
+    $before = count($this->requests);
+    $this->http->append(...array_fill(0, count($failed), new Response(200)));
+    unserialize($payload)->execute(Blitz::$plugin->queue);
+    $retried = array_slice($this->requests, $before);
+    expect(array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'][0], $retried))->toBe($failed)
+        ->and($retried[0]['request']->getHeaderLine('AccessKey'))->toBe('corrected')
+        ->and($this->jobs)->toHaveCount(1);
 })->with([
-    'key rejected after the first URL' => ['test-only', [new Response(200), new Response(401)]],
+    'key rejected after the first URL' => ['test-only', [new Response(200), new Response(401), new Response(401)]],
     'missing key' => [null, []],
 ]);
 
-it('reports a terminal driver failure without replaying any request', function(array $statuses, string $message) {
+it('reports a terminal driver failure without replaying completed requests', function(array $statuses, string $message) {
     Blitz::$plugin->settings->maxRetryAttempts = 1;
     Blitz::$plugin->set('cachePurger', $this->purger);
     $pages = [];
@@ -296,7 +305,8 @@ it('reports a terminal driver failure without replaying any request', function(a
         $pages[] = new SiteUriModel(['siteId' => 1, 'uri' => "https://example.test/$index"]);
         $this->http->append(new Response($status));
     }
-    $this->http->append(new Response(200), new Response(200));
+    // The purge job repeats the failed request and gets the same answer.
+    $this->http->append(new Response(end($statuses)), new Response(200));
     Craft::$app = ($this->craftApp)(blitzDb(driverTables()));
     try {
         $this->purger->purgeUris($pages);
@@ -306,7 +316,8 @@ it('reports a terminal driver failure without replaying any request', function(a
         expect($payload)->not->toContain('test-only')
             ->and($failure->work['urls'])->toBe([end($pages)->uri])
             ->and(fn() => $failure->execute(Blitz::$plugin->queue))->toThrow(PurgeException::class, $message)
-            ->and($this->requests)->toHaveCount(count($pages))->and($this->jobs)->toHaveCount(2);
+            ->and(array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'][0], $this->requests))
+            ->toBe([...array_column($pages, 'uri'), end($pages)->uri])->and($this->jobs)->toHaveCount(2);
     } finally {
         Craft::$app = null;
     }
@@ -366,7 +377,7 @@ it('leaves the order of queued page purges to Blitz, which purges expired pages 
 
 it('keeps a separate page purge when Blitz groups it with a rejected URL', function() {
     Blitz::$plugin->set('cachePurger', $this->purger);
-    $this->http->append(new Response(400), new Response(200));
+    $this->http->append(new Response(400), new Response(400), new Response(200));
     $urls = ['https://example.test/a', 'https://example.test/b'];
     Craft::$app = ($this->craftApp)(blitzDb(driverTables()));
     try {
@@ -383,7 +394,7 @@ it('keeps a separate page purge when Blitz groups it with a rejected URL', funct
             ->and($this->jobs[3]->job->work['urls'])->toBe([$urls[0]])
             ->and(fn() => $this->jobs[3]->job->execute($queue))->toThrow(PurgeException::class, 'status 400');
         $this->jobs[2]->job->execute($queue);
-        expect(array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'][0], $this->requests))->toBe($urls);
+        expect(array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'][0], $this->requests))->toBe([$urls[0], $urls[0], $urls[1]]);
     } finally {
         Craft::$app = null;
     }
