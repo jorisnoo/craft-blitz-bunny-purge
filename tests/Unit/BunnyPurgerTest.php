@@ -2,10 +2,13 @@
 
 use craft\events\RegisterComponentTypesEvent;
 use GuzzleHttp\Client;
+use craft\elements\Entry;
 use GuzzleHttp\ClientInterface;
+use GuzzleHttp\Exception\ConnectException;
 use GuzzleHttp\Handler\MockHandler;
 use GuzzleHttp\HandlerStack;
 use GuzzleHttp\Middleware;
+use GuzzleHttp\Psr7\Request;
 use GuzzleHttp\Psr7\Response;
 use Noo\CraftBlitzBunnyPurge\BunnyPurgeJob;
 use Noo\CraftBlitzBunnyPurge\BunnyPurger;
@@ -17,12 +20,33 @@ use putyourlightson\blitz\Blitz;
 use putyourlightson\blitz\helpers\CacheGeneratorHelper;
 use putyourlightson\blitz\helpers\CachePurgerHelper;
 use putyourlightson\blitz\jobs\DriverJob;
+use putyourlightson\blitz\jobs\RefreshCacheJob;
+use putyourlightson\blitz\models\RefreshDataModel;
 use putyourlightson\blitz\models\SettingsModel;
 use putyourlightson\blitz\models\SiteUriModel;
+use putyourlightson\blitz\services\CacheTagsService;
+use putyourlightson\blitz\services\ClearCacheService;
+use putyourlightson\blitz\services\RefreshCacheService;
 use yii\base\Event;
 use yii\db\Connection;
 use yii\queue\ExecEvent;
+use yii\queue\JobInterface;
 use yii\queue\sync\Queue;
+
+/** Blitz's tables in the disposable test database, created empty. */
+function blitzDb(array $tables): Connection
+{
+    $socket = getenv('BUNNY_TEST_MYSQL_SOCKET');
+    if (!$socket) {
+        throw new RuntimeException('Run the suite with: bash scripts/with-test-mysql.sh vendor/bin/pest');
+    }
+    $db = new Connection(['dsn' => "mysql:unix_socket={$socket};dbname=bunny_queue_test", 'username' => 'root']);
+    foreach ($tables as $name => $columns) {
+        $db->createCommand("DROP TABLE IF EXISTS {$name}")->execute();
+        $db->createCommand("CREATE TABLE {$name} ({$columns})")->execute();
+    }
+    return $db;
+}
 
 beforeEach(function() {
     $this->http = new MockHandler();
@@ -32,8 +56,10 @@ beforeEach(function() {
     $this->purger = new class extends BunnyPurger {
         public ClientInterface $client;
         public array $waits = [];
+        public float $time = 0;
         protected function createClient(): ClientInterface { return $this->client; }
         protected function waitForRefill(int $seconds): void { $this->waits[] = $seconds; }
+        protected function now(): float { return $this->time; }
     };
     $this->purger->client = new Client(['handler' => $stack]);
     $this->purger->apiKey = 'test-only';
@@ -47,6 +73,20 @@ beforeEach(function() {
     Blitz::$plugin->queue->on(Queue::EVENT_AFTER_PUSH, function($event) {
         $this->jobs[] = $event;
     });
+    // The parts of a Craft application that Blitz's jobs reach for.
+    $this->craftApp = function(Connection $db) {
+        $i18n = $this->createMock(\craft\i18n\I18N::class);
+        $i18n->method('translate')->willReturnArgument(1);
+        $mutex = $this->createMock(\yii\mutex\Mutex::class);
+        $mutex->method('acquire')->willReturn(true);
+        $app = $this->getMockBuilder(\craft\console\Application::class)->disableOriginalConstructor()
+            ->onlyMethods(['getDb', 'getMutex', 'getI18n', 'getElements'])->getMock();
+        $app->method('getDb')->willReturn($db);
+        $app->method('getMutex')->willReturn($mutex);
+        $app->method('getI18n')->willReturn($i18n);
+        $app->method('getElements')->willReturn($this->createMock(\craft\services\Elements::class));
+        return $app;
+    };
 });
 
 it('sends the documented native Core API request without changing the URL cache key', function() {
@@ -102,6 +142,89 @@ it('finishes explicit inline work, including deferred URLs and a retry on each b
     $bodies = array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'], $this->requests);
     expect($bodies)->toBe([array_slice($urls, 0, 15), array_slice($urls, 0, 15), [$urls[15]], [$urls[15]]])
         ->and($progress)->toBe([[0, 16], [15, 16], [16, 16]])->and($this->purger->waits)->toBe([45, 30, 30])->and($this->jobs)->toBeEmpty();
+});
+
+it('lets Blitz finish its refresh when purging the changed pages fails or has to wait', function(array $responses, int $pages, int $sent, array $queued) {
+    $urls = array_map(fn($i) => sprintf('https://example.test/%04d%s', $i, $pages === 1601 ? '' : '/'), range(1, $pages));
+    $db = blitzDb([
+        'elements_sites' => 'elementId INT, siteId INT, uri VARCHAR(255)',
+        'blitz_caches' => 'id INT, siteId INT, uri VARCHAR(255)',
+        'blitz_elementcaches' => 'cacheId INT, elementId INT, siteId INT',
+        'blitz_elementfieldcaches' => 'cacheId INT, elementId INT, siteId INT, fieldInstanceUid CHAR(36)',
+        'blitz_elementqueries' => 'id INT, type VARCHAR(255), params TEXT',
+        'blitz_elementquerycaches' => 'cacheId INT, queryId INT',
+        'blitz_elementquerysources' => 'queryId INT, sourceId INT',
+    ]);
+    $db->createCommand()->batchInsert('elements_sites', ['elementId', 'siteId', 'uri'], array_map(fn($url) => [1, 1, $url], $urls))->execute();
+    // The home page lists the changed entry, so it is found only after the inline purge.
+    $db->createCommand()->insert('blitz_caches', ['id' => 7, 'siteId' => 1, 'uri' => 'https://example.test/home'])->execute();
+    $db->createCommand()->insert('blitz_elementcaches', ['cacheId' => 7, 'elementId' => 1, 'siteId' => 1])->execute();
+    $refreshed = null;
+    $refreshCache = $this->getMockBuilder(RefreshCacheService::class)->disableOriginalConstructor()->onlyMethods(['refreshSiteUris'])->getMock();
+    $refreshCache->refreshData = new RefreshDataModel();
+    $refreshCache->method('refreshSiteUris')->willReturnCallback(function(array $siteUris) use (&$refreshed) { $refreshed = array_column($siteUris, 'uri'); });
+    Blitz::$plugin->set('refreshCache', $refreshCache);
+    Blitz::$plugin->set('clearCache', $this->createMock(ClearCacheService::class));
+    Blitz::$plugin->set('cacheTags', $this->createMock(CacheTagsService::class));
+    Blitz::$plugin->set('cachePurger', $this->purger);
+    $this->purger->batchSize = 50;
+    $this->http->append(...$responses, ...array_fill(0, 200, new Response(200)));
+    $data = new RefreshDataModel();
+    $data->addElementId(Entry::class, 1);
+    Craft::$app = ($this->craftApp)($db);
+    try {
+        (new RefreshCacheJob(['data' => $data->data]))->execute(Blitz::$plugin->queue);
+    } finally {
+        Craft::$app = null;
+    }
+    $sentUrls = array_merge(...array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'], $this->requests));
+    expect($refreshed)->toBe([...$urls, 'https://example.test/home'])->and($this->purger->waits)->toBeEmpty()
+        ->and($sentUrls)->toBe(array_slice($urls, 0, $sent))
+        ->and(array_map(fn($e) => [get_class($e->job), $e->delay, $e->job->work['attempt'], count($e->job->work['urls']), count($e->job->work['tail'])], $this->jobs))->toBe($queued);
+})->with([
+    'rejected key' => [[new Response(401)], 1, 1, [[BunnyPurgeJob::class, 0, 0, 1, 0]]],
+    'server error' => [[new Response(503)], 1, 1, [[BunnyPurgeJob::class, 30, 1, 1, 0]]],
+    'rate limit without Retry-After' => [[new Response(429)], 1, 1, [[BunnyPurgeJob::class, 60, 1, 1, 0]]],
+    'unreachable' => [[new ConnectException('offline', new Request('POST', 'https://gateway.example/purge'))], 1, 1, [[BunnyPurgeJob::class, 30, 1, 1, 0]]],
+    'failure after the first batch' => [[new Response(200), new Response(503)], 30, 15, [[BunnyPurgeJob::class, 30, 0, 15, 0]]],
+    '151 trailing-slash pages' => [[], 151, 15, [[BunnyPurgeJob::class, 30, 0, 136, 0]]],
+    '1,601 plain pages' => [[], 1601, 100, [[BunnyPurgeJob::class, 20, 0, 1501, 0]]],
+]);
+
+it('passes a failure inside another queue job on to a purge job that reports it', function(?string $apiKey, array $responses) {
+    $this->purger->apiKey = $apiKey;
+    $this->http->append(...$responses);
+    $urls = ['https://example.test/a', 'https://example.test/b'];
+    $job = new class implements JobInterface {
+        public BunnyPurger $purger;
+        public array $urls;
+        public function execute($queue): void { $this->purger->purgeUrls($this->urls); }
+    };
+    $job->purger = $this->purger;
+    $job->urls = $urls;
+    $job->execute(Blitz::$plugin->queue);
+    expect(array_map(fn($e) => [$e->delay, $e->job->work], $this->jobs))->toBe([[0, ['urls' => $urls, 'attempt' => 0, 'tail' => []]]])
+        ->and($this->purger->waits)->toBeEmpty();
+    Blitz::$plugin->set('cachePurger', $this->purger);
+    expect(fn() => $this->jobs[0]->job->execute(Blitz::$plugin->queue))->toThrow(PurgeException::class)->and($this->jobs)->toHaveCount(1);
+})->with([
+    'key rejected after the first URL' => ['test-only', [new Response(200), new Response(401), new Response(401)]],
+    'missing key' => [null, []],
+]);
+
+it('still waits and throws when an inline purge runs outside a queue job', function(array $responses, array $waits) {
+    $this->http->append(...$responses);
+    expect(fn() => $this->purger->purgeUrls(['https://example.test/a']))->toThrow(PurgeException::class)
+        ->and($this->purger->waits)->toBe($waits)->and($this->jobs)->toBeEmpty();
+})->with([[[new Response(401)], []], [[new Response(503), new Response(503)], [10]]]);
+
+it('leaves the rest to the next job when responses are slow', function() {
+    $urls = ['https://example.test/a', 'https://example.test/b', 'https://example.test/c'];
+    $slow = function() { $this->purger->time += 20; return new Response(200); };
+    $this->http->append($slow, $slow);
+    $this->purger->resumeBunnyPurge(['urls' => $urls, 'attempt' => 0, 'tail' => ['https://example.test/d']], static function() {});
+    expect($this->requests)->toHaveCount(2)->and($this->jobs)->toHaveCount(1)->and($this->jobs[0]->delay)->toBe(0)
+        ->and($this->jobs[0]->job->work)->toBe(['urls' => [$urls[2]], 'attempt' => 0, 'tail' => ['https://example.test/d']]);
 });
 
 it('does not transfer a queued retry attempt to an unattempted batch', function() {

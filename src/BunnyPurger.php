@@ -18,6 +18,7 @@ use putyourlightson\blitz\drivers\purgers\BaseCachePurger;
 use putyourlightson\blitz\events\RefreshCacheEvent;
 use putyourlightson\blitz\helpers\SiteUriHelper;
 use yii\log\Logger;
+use yii\queue\JobInterface;
 
 class BunnyPurger extends BaseCachePurger
 {
@@ -32,6 +33,12 @@ class BunnyPurger extends BaseCachePurger
     public const CONNECT_TIMEOUT = 10;
 
     public const REQUEST_TIMEOUT = 30;
+
+    /**
+     * Seconds a queue job keeps sending before it leaves the rest to the next
+     * job, so slow responses cannot use up the job's time limit.
+     */
+    public const QUEUE_JOB_SECONDS = 30;
 
     /** @deprecated Use $batchSize instead. */
     public const API_URL_LIMIT = self::DEFAULT_BATCH_SIZE;
@@ -123,10 +130,34 @@ class BunnyPurger extends BaseCachePurger
         $this->purgeUrls(SiteUriHelper::getUrlsFromSiteUris($siteUris), $setProgressHandler);
     }
 
-    /** @param string[] $urls */
+    /**
+     * Purges the URLs before returning: waits for rate limits and retries, and
+     * throws on failure.
+     *
+     * Inside a queue job it neither waits nor throws. Blitz calls this from its
+     * refresh job before it looks up the other pages to refresh, and from its
+     * driver job. The call sends what one run allows and leaves the rest, the
+     * retries and any failure to a BunnyPurgeJob.
+     *
+     * @param string[] $urls
+     */
     public function purgeUrls(array $urls, ?callable $setProgressHandler = null): void
     {
-        $this->runBatches($urls, $setProgressHandler, false);
+        if (!$this->isCalledFromQueueJob()) {
+            $this->runBatches($urls, $setProgressHandler, false);
+
+            return;
+        }
+
+        try {
+            $this->runBatches($urls, $setProgressHandler, true);
+        } catch (PurgeException $exception) {
+            // The purge job fails with the same error, where the queue shows it.
+            Blitz::$plugin->log('Bunny CDN purge failed; passing it to a purge job. {error}', [
+                'error' => $exception->getMessage(),
+            ], Logger::LEVEL_WARNING);
+            $this->queuePurgeJob($urls);
+        }
     }
 
     /** Called by BunnyPurgeJob. */
@@ -150,9 +181,15 @@ class BunnyPurger extends BaseCachePurger
         if ($progress !== null) {
             $progress($count, $total, $label);
         }
+        $deadline = $queued ? $this->now() + self::QUEUE_JOB_SECONDS : null;
 
         while (true) {
             foreach ($plan->batches as $index => $batch) {
+                if ($deadline !== null && $this->now() >= $deadline) {
+                    $this->queuePurgeJob($plan->urlsFrom($index), 0, $attempt, array_merge($plan->deferred, $tail));
+                    return;
+                }
+
                 while (true) {
                     try {
                         $options = ['headers' => $headers, 'allow_redirects' => false, 'http_errors' => true];
@@ -209,6 +246,22 @@ class BunnyPurger extends BaseCachePurger
         while (($seconds = sleep($seconds)) > 0) {
             // Resume the unslept interval if the process received a signal.
         }
+    }
+
+    protected function now(): float
+    {
+        return microtime(true);
+    }
+
+    private function isCalledFromQueueJob(): bool
+    {
+        foreach (debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT | DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+            if ($frame['function'] === 'execute' && ($frame['object'] ?? null) instanceof JobInterface) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     public function test(): bool
