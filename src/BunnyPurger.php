@@ -169,19 +169,36 @@ class BunnyPurger extends BaseCachePurger
         try {
             $this->runBatches($urls, $setProgressHandler, true);
         } catch (PurgeException $exception) {
-            // The purge job repeats only the failed request, so the queue shows
-            // the failure and can retry it once the cause is fixed.
-            Blitz::$plugin->log('Bunny CDN purge failed; passing it to a purge job. {error}', [
-                'error' => $exception->getMessage(),
-            ], Logger::LEVEL_WARNING);
-            $this->queuePurgeJob($exception->batch->urls ?? $urls, $exception->retryAfter);
+            $this->queueFailedPurge($exception, $urls);
         }
     }
 
     /** Called by BunnyPurgeJob. */
     public function resumeBunnyPurge(array $work, callable $setProgressHandler): void
     {
-        $this->runBatches($work['urls'], $setProgressHandler, true, $work['attempt'], $work['tail']);
+        try {
+            $this->runBatches($work['urls'], $setProgressHandler, true, $work['attempt'], $work['tail']);
+        } catch (PurgeException $exception) {
+            // This job can fail as it is, unless a retry would repeat finished URLs.
+            if (!$exception->isKeyRejected() || $exception->sent === 0) {
+                throw $exception;
+            }
+            $this->queueFailedPurge($exception, $exception->urls);
+        }
+    }
+
+    /**
+     * The purge job repeats only what failed, so the queue shows the failure
+     * and can retry it once the cause is fixed.
+     *
+     * @param string[] $urls
+     */
+    private function queueFailedPurge(PurgeException $exception, array $urls): void
+    {
+        Blitz::$plugin->log('Bunny CDN purge failed; passing it to a purge job. {error}', [
+            'error' => $exception->getMessage(),
+        ], Logger::LEVEL_WARNING);
+        $this->queuePurgeJob($exception->urls ?? $urls, $exception->retryAfter);
     }
 
     private function runBatches(array $urls, ?callable $progress, bool $queued, int $attempt = 0, array $tail = []): void
@@ -212,12 +229,14 @@ class BunnyPurger extends BaseCachePurger
                     try {
                         $retry = $this->sendBatch($client, $endpoint, $headers, $native, $batch, $attempt);
                     } catch (PurgeException $exception) {
-                        $exception->batch = $batch;
-                        // Blitz may have combined several independent purges in this run.
+                        $remaining = array_merge($plan->urlsFrom($index + 1), $plan->deferred, $tail);
+                        $exception->sent = $count;
+                        // One failed job for all of them, not one per page.
+                        $exception->urls = $exception->isKeyRejected() ? array_merge($batch->urls, $remaining) : $batch->urls;
                         if ($queued) {
-                            $remaining = array_merge($plan->urlsFrom($index + 1), $plan->deferred, $tail);
                             $this->rememberRefreshWork($batch, $remaining, $exception->retryAfter);
-                            if ($remaining) {
+                            // Blitz may have combined several independent purges in this run.
+                            if ($remaining && !$exception->isKeyRejected()) {
                                 $this->queuePurgeJob($remaining, max($exception->retryAfter, PurgeBatcher::pacingSeconds(true)));
                             }
                         }
