@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.2] - 2026-12-29
+
+### Fixed
+
+- When Bunny rejects the access key with `401`, one failed job now keeps every page that is still unsent, instead of one failed job per page. After correcting the key, retry that job in Craft's queue to purge those pages. Pages purged earlier are not sent again.
+
 ## [1.2.1] - 2026-12-29
 
 ### Fixed
