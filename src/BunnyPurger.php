@@ -206,6 +206,13 @@ class BunnyPurger extends BaseCachePurger
                         $delay = $this->sendBatch($client, $endpoint, $headers, $native, $batch, $attempt);
                     } catch (PurgeException $exception) {
                         $exception->batch = $batch;
+                        // Blitz may have combined several independent purges in this run.
+                        if ($queued) {
+                            $remaining = array_merge($plan->urlsFrom($index + 1), $plan->deferred, $tail);
+                            if ($remaining) {
+                                $this->queuePurgeJob($remaining, max($exception->retryAfter, PurgeBatcher::pacingSeconds(true)));
+                            }
+                        }
                         throw $exception;
                     }
                     if ($delay === null) {
@@ -468,7 +475,11 @@ class BunnyPurger extends BaseCachePurger
         $maxAttempts = Blitz::$plugin->settings->maxRetryAttempts;
 
         if ($attempt + 1 >= $maxAttempts) {
-            throw new PurgeException("Bunny CDN purge gave up after {$maxAttempts} attempts, last {$reason}.", 0, $exception);
+            $failure = new PurgeException("Bunny CDN purge gave up after {$maxAttempts} attempts, last {$reason}.", 0, $exception);
+            if ($status === 429) {
+                $failure->retryAfter = $delay;
+            }
+            throw $failure;
         }
 
         Blitz::$plugin->log('Bunny CDN purge {reason}; retrying the batch in {seconds}s.', [

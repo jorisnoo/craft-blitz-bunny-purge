@@ -11,6 +11,7 @@ use yii\base\Exception;
 class PurgeException extends Exception
 {
     public ?PurgeBatch $batch = null;
+    public int $retryAfter = 0;
 
     public function getName(): string
     {

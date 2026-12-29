@@ -301,6 +301,41 @@ it('leaves the order of queued page purges to Blitz, which purges expired pages 
     'clear and regenerate' => [SettingsModel::REFRESH_MODE_CLEAR_AND_GENERATE, ['https://example.test/a'], [DriverJob::class, BunnyPurgeJob::class, BunnyPurgeJob::class]],
 ]);
 
+it('keeps a separate page purge when Blitz groups it with a rejected URL', function() {
+    Blitz::$plugin->set('cachePurger', $this->purger);
+    $this->http->append(new Response(400), new Response(200));
+    $urls = ['https://example.test/a', 'https://example.test/b'];
+    Craft::$app = ($this->craftApp)(blitzDb(driverTables()));
+    try {
+        foreach ($urls as $url) {
+            $this->purger->purgeUris([new SiteUriModel(['siteId' => 1, 'uri' => $url])]);
+        }
+        $queue = Blitz::$plugin->queue;
+        $this->jobs[0]->job->execute($queue);
+        $this->jobs[1]->job->execute($queue);
+        expect(DriverQueueHelper::getPendingCount(CachePurgerHelper::DRIVER_ID, 'purgeUrisWithProgress'))->toBe(0)
+            ->and($this->jobs)->toHaveCount(4)
+            ->and($this->jobs[2]->delay)->toBe(30)
+            ->and($this->jobs[2]->job->work)->toBe(['urls' => [$urls[1]], 'attempt' => 0, 'tail' => []])
+            ->and($this->jobs[3]->job->work['urls'])->toBe([$urls[0]])
+            ->and(fn() => $this->jobs[3]->job->execute($queue))->toThrow(PurgeException::class, 'status 400');
+        $this->jobs[2]->job->execute($queue);
+        expect(array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'][0], $this->requests))->toBe($urls);
+    } finally {
+        Craft::$app = null;
+    }
+});
+
+it('paces unsent batches, deferred URLs and the tail after the last allowed attempt', function() {
+    $urls = array_map(fn($i) => "https://example.test/$i/", range(1, 16));
+    $tail = ['https://example.test/other'];
+    $this->http->append(new Response(429, ['Retry-After' => '120']));
+    expect(fn() => $this->purger->resumeBunnyPurge(['urls' => $urls, 'attempt' => 1, 'tail' => $tail], static function() {}))
+        ->toThrow(PurgeException::class, 'gave up')
+        ->and($this->jobs)->toHaveCount(1)->and($this->jobs[0]->delay)->toBe(120)
+        ->and($this->jobs[0]->job->work)->toBe(['urls' => [...array_slice($urls, 1), ...$tail], 'attempt' => 0, 'tail' => []]);
+});
+
 it('does not transfer a queued retry attempt to an unattempted batch', function() {
     $urls = ['https://example.test/a', 'https://example.test/b'];
     $this->http->append(new Response(503), new Response(200), new Response(503), new Response(200));
