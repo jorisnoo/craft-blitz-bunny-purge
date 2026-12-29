@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.2.1] - 2026-12-29
+
+### Fixed
+
+- A slow or failed Bunny purge no longer interrupts Blitz's cache refresh before it finds the other pages that show the edited content. Inside a queue job, the purger sends what one run allows and leaves the rest, retries and failures to its own purge job.
+- Queued page purges now wait for Blitz. When Blitz keeps serving old pages until they are regenerated, the purge starts only afterwards, so Bunny cannot cache an old page again.
+- One rejected page no longer stops the purge of other pages queued with it. After fixing the cause, retry the failed job in Craft's queue to purge its pages with the current settings.
+
 ## [1.2.0] - 2026-12-03
 
 ### Breaking
