@@ -19,8 +19,15 @@ class BunnyPurgeJob extends PurgeSiteJob
     /** @var array{urls: string[], attempt: int, tail: string[]} */
     public array $work = ['urls' => [], 'attempt' => 0, 'tail' => []];
 
+    /** @var array{message: string, code: int}|null Terminal failure from another job. */
+    public ?array $failure = null;
+
     public function execute($queue): void
     {
+        if ($this->failure !== null) {
+            throw new PurgeException($this->failure['message'], $this->failure['code']);
+        }
+
         $purger = Blitz::$plugin->cachePurger;
 
         // Nothing is left to send to Bunny once another purger is selected.

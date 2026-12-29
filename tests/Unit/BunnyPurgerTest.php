@@ -49,6 +49,14 @@ function blitzDb(array $tables): Connection
     return $db;
 }
 
+function driverTables(): array
+{
+    return [
+        'blitz_queuesiteuris' => 'id INT AUTO_INCREMENT PRIMARY KEY, siteId INT, uri TEXT, uriHash CHAR(32)',
+        'blitz_driverqueue' => 'id INT AUTO_INCREMENT PRIMARY KEY, siteUriId INT, driverId VARCHAR(255), driverMethod VARCHAR(255), priority INT, revision CHAR(36)',
+    ];
+}
+
 beforeEach(function() {
     $this->http = new MockHandler();
     $stack = HandlerStack::create($this->http);
@@ -207,13 +215,41 @@ it('passes a failure inside another queue job on to a purge job that reports it'
     $job->purger = $this->purger;
     $job->urls = $urls;
     $job->execute(Blitz::$plugin->queue);
-    expect(array_map(fn($e) => [$e->delay, $e->job->work], $this->jobs))->toBe([[0, ['urls' => $urls, 'attempt' => 0, 'tail' => []]]])
+    $failed = $apiKey === null ? $urls : [$urls[1]];
+    expect(array_map(fn($e) => [$e->delay, $e->job->work], $this->jobs))->toBe([[0, ['urls' => $failed, 'attempt' => 0, 'tail' => []]]])
         ->and($this->purger->waits)->toBeEmpty();
     Blitz::$plugin->set('cachePurger', $this->purger);
     expect(fn() => $this->jobs[0]->job->execute(Blitz::$plugin->queue))->toThrow(PurgeException::class)->and($this->jobs)->toHaveCount(1);
 })->with([
-    'key rejected after the first URL' => ['test-only', [new Response(200), new Response(401), new Response(401)]],
+    'key rejected after the first URL' => ['test-only', [new Response(200), new Response(401)]],
     'missing key' => [null, []],
+]);
+
+it('reports a terminal driver failure without replaying any request', function(array $statuses, string $message) {
+    Blitz::$plugin->settings->maxRetryAttempts = 1;
+    Blitz::$plugin->set('cachePurger', $this->purger);
+    $pages = [];
+    foreach ($statuses as $index => $status) {
+        $pages[] = new SiteUriModel(['siteId' => 1, 'uri' => "https://example.test/$index"]);
+        $this->http->append(new Response($status));
+    }
+    $this->http->append(new Response(200), new Response(200));
+    Craft::$app = ($this->craftApp)(blitzDb(driverTables()));
+    try {
+        $this->purger->purgeUris($pages);
+        $this->jobs[0]->job->execute(Blitz::$plugin->queue);
+        $payload = serialize($this->jobs[1]->job);
+        $failure = unserialize($payload);
+        expect($payload)->not->toContain('test-only')
+            ->and($failure->work['urls'])->toBe([end($pages)->uri])
+            ->and(fn() => $failure->execute(Blitz::$plugin->queue))->toThrow(PurgeException::class, $message)
+            ->and($this->requests)->toHaveCount(count($pages))->and($this->jobs)->toHaveCount(2);
+    } finally {
+        Craft::$app = null;
+    }
+})->with([
+    'permanent rejection after success' => [[200, 400], 'failed with status 400'],
+    'no attempts left' => [[429], 'gave up after 1 attempts'],
 ]);
 
 it('still waits and throws when an inline purge runs outside a queue job', function(array $responses, array $waits) {
@@ -234,10 +270,7 @@ it('leaves the rest to the next job when responses are slow', function() {
 it('leaves the order of queued page purges to Blitz, which purges expired pages only once they are regenerated', function(int $refreshMode, array $sentWhileGenerating, array $jobs) {
     Blitz::$plugin->settings->refreshMode = $refreshMode;
     Blitz::$plugin->set('cachePurger', $this->purger);
-    $db = blitzDb([
-        'blitz_queuesiteuris' => 'id INT AUTO_INCREMENT PRIMARY KEY, siteId INT, uri TEXT, uriHash CHAR(32)',
-        'blitz_driverqueue' => 'id INT AUTO_INCREMENT PRIMARY KEY, siteUriId INT, driverId VARCHAR(255), driverMethod VARCHAR(255), priority INT, revision CHAR(36)',
-    ]);
+    $db = blitzDb(driverTables());
     $urls = ['https://example.test/a', 'https://example.test/b'];
     $pages = array_map(fn($url) => new SiteUriModel(['siteId' => 1, 'uri' => $url]), $urls);
     // The first request fails, so the retry and the rest move to the plugin's own purge jobs.

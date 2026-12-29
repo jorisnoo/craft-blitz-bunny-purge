@@ -167,7 +167,7 @@ class BunnyPurger extends BaseCachePurger
             Blitz::$plugin->log('Bunny CDN purge failed; passing it to a purge job. {error}', [
                 'error' => $exception->getMessage(),
             ], Logger::LEVEL_WARNING);
-            $this->queuePurgeJob($urls);
+            $this->queuePurgeJob($exception->batch->urls ?? $urls, failure: $exception);
         }
     }
 
@@ -203,29 +203,21 @@ class BunnyPurger extends BaseCachePurger
 
                 while (true) {
                     try {
-                        $options = ['headers' => $headers, 'allow_redirects' => false, 'http_errors' => true];
-                        if ($native) {
-                            // The nested URL is data, including any existing percent escapes.
-                            $uri = Uri::withQueryValue($endpoint, 'url', rawurlencode($batch->urls[0]));
-                        } else {
-                            $uri = $endpoint;
-                            $options['json'] = ['urls' => $batch->urls];
-                        }
-                        $response = $client->request('POST', $uri, $options);
-                        if (intdiv($response->getStatusCode(), 100) !== 2) {
-                            throw new PurgeException('Bunny CDN purge returned HTTP ' . $response->getStatusCode());
-                        }
-                        break;
-                    } catch (GuzzleException $exception) {
-                        $delay = $this->retryDelay($exception, $batch, $attempt);
-                        ++$attempt;
-                        if ($queued) {
-                            $remaining = array_merge($plan->urlsFrom($index + 1), $plan->deferred, $tail);
-                            $this->queuePurgeJob($batch->urls, $delay, $attempt, $remaining);
-                            return;
-                        }
-                        $this->waitForRefill($delay);
+                        $delay = $this->sendBatch($client, $endpoint, $headers, $native, $batch, $attempt);
+                    } catch (PurgeException $exception) {
+                        $exception->batch = $batch;
+                        throw $exception;
                     }
+                    if ($delay === null) {
+                        break;
+                    }
+                    ++$attempt;
+                    if ($queued) {
+                        $remaining = array_merge($plan->urlsFrom($index + 1), $plan->deferred, $tail);
+                        $this->queuePurgeJob($batch->urls, $delay, $attempt, $remaining);
+                        return;
+                    }
+                    $this->waitForRefill($delay);
                 }
 
                 $attempt = 0;
@@ -417,16 +409,41 @@ class BunnyPurger extends BaseCachePurger
     /**
      * @param string[] $urls
      */
-    private function queuePurgeJob(array $urls, int $delay = 0, int $attempt = 0, array $tail = []): void
+    private function queuePurgeJob(array $urls, int $delay = 0, int $attempt = 0, array $tail = [], ?PurgeException $failure = null): void
     {
         Queue::push(
             job: new BunnyPurgeJob([
                 'work' => ['urls' => $urls, 'attempt' => $attempt, 'tail' => $tail],
+                // Never serialize the previous HTTP exception and its request headers.
+                'failure' => $failure === null ? null : ['message' => $failure->getMessage(), 'code' => $failure->getCode()],
             ]),
             priority: Blitz::$plugin->settings->driverJobPriority,
             delay: $delay > 0 ? $delay : null,
             queue: Blitz::$plugin->queue,
         );
+    }
+
+    /** Returns the retry delay, or null on success. */
+    private function sendBatch(ClientInterface $client, Uri $endpoint, array $headers, bool $native, PurgeBatch $batch, int $attempt): ?int
+    {
+        $options = ['headers' => $headers, 'allow_redirects' => false, 'http_errors' => true];
+        if ($native) {
+            // The nested URL is data, including any existing percent escapes.
+            $uri = Uri::withQueryValue($endpoint, 'url', rawurlencode($batch->urls[0]));
+        } else {
+            $uri = $endpoint;
+            $options['json'] = ['urls' => $batch->urls];
+        }
+        try {
+            $response = $client->request('POST', $uri, $options);
+        } catch (GuzzleException $exception) {
+            return $this->retryDelay($exception, $batch, $attempt);
+        }
+        if (intdiv($response->getStatusCode(), 100) !== 2) {
+            throw new PurgeException('Bunny CDN purge returned HTTP ' . $response->getStatusCode());
+        }
+
+        return null;
     }
 
     private function retryDelay(GuzzleException $exception, PurgeBatch $batch, int $attempt): int
