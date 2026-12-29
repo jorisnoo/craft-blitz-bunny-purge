@@ -18,6 +18,9 @@ use putyourlightson\blitz\drivers\purgers\BaseCachePurger;
 use putyourlightson\blitz\events\RefreshCacheEvent;
 use putyourlightson\blitz\helpers\CachePurgerHelper;
 use putyourlightson\blitz\helpers\SiteUriHelper;
+use putyourlightson\blitz\jobs\RefreshCacheJob;
+use putyourlightson\blitz\models\SiteUriModel;
+use WeakMap;
 use yii\log\Logger;
 use yii\queue\JobInterface;
 
@@ -51,6 +54,9 @@ class BunnyPurger extends BaseCachePurger
     public ?string $authType = 'access_key';
 
     public int|string|null $batchSize = self::DEFAULT_BATCH_SIZE;
+
+    /** @var WeakMap<RefreshCacheJob, array{until: float, wildcard: bool, covered: array<string, true>}>|null */
+    private ?WeakMap $refreshWork = null;
 
     public static function displayName(): string
     {
@@ -126,7 +132,7 @@ class BunnyPurger extends BaseCachePurger
         }
 
         if ($queue) {
-            CachePurgerHelper::addPurgerJob($event->siteUris, 'purgeUrisWithProgress');
+            $this->queuePagePurges($event->siteUris);
         } else {
             $this->purgeUrlsQueued(SiteUriHelper::getUrlsFromSiteUris($event->siteUris), $setProgressHandler, false);
         }
@@ -154,7 +160,7 @@ class BunnyPurger extends BaseCachePurger
      */
     public function purgeUrls(array $urls, ?callable $setProgressHandler = null): void
     {
-        if (!$this->isCalledFromQueueJob()) {
+        if ($this->currentQueueJob() === null) {
             $this->runBatches($urls, $setProgressHandler, false);
 
             return;
@@ -203,24 +209,29 @@ class BunnyPurger extends BaseCachePurger
 
                 while (true) {
                     try {
-                        $delay = $this->sendBatch($client, $endpoint, $headers, $native, $batch, $attempt);
+                        $retry = $this->sendBatch($client, $endpoint, $headers, $native, $batch, $attempt);
                     } catch (PurgeException $exception) {
                         $exception->batch = $batch;
                         // Blitz may have combined several independent purges in this run.
                         if ($queued) {
                             $remaining = array_merge($plan->urlsFrom($index + 1), $plan->deferred, $tail);
+                            $this->rememberRefreshWork($batch, $remaining, $exception->retryAfter);
                             if ($remaining) {
                                 $this->queuePurgeJob($remaining, max($exception->retryAfter, PurgeBatcher::pacingSeconds(true)));
                             }
                         }
                         throw $exception;
                     }
-                    if ($delay === null) {
+                    if ($retry === null) {
                         break;
                     }
+                    [$delay, $rateLimited] = $retry;
                     ++$attempt;
                     if ($queued) {
                         $remaining = array_merge($plan->urlsFrom($index + 1), $plan->deferred, $tail);
+                        if ($rateLimited) {
+                            $this->rememberRefreshWork($batch, $remaining, $delay);
+                        }
                         $this->queuePurgeJob($batch->urls, $delay, $attempt, $remaining);
                         return;
                     }
@@ -263,15 +274,68 @@ class BunnyPurger extends BaseCachePurger
         return microtime(true);
     }
 
-    private function isCalledFromQueueJob(): bool
+    private function currentQueueJob(): ?JobInterface
     {
         foreach (debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT | DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
             if ($frame['function'] === 'execute' && ($frame['object'] ?? null) instanceof JobInterface) {
-                return true;
+                return $frame['object'];
             }
         }
 
-        return false;
+        return null;
+    }
+
+    /** @param string[] $remaining */
+    private function rememberRefreshWork(PurgeBatch $batch, array $remaining, int $delay): void
+    {
+        $job = $this->currentQueueJob();
+        if ($job instanceof RefreshCacheJob) {
+            $this->refreshWork ??= new WeakMap();
+            $this->refreshWork[$job] = [
+                'until' => $this->now() + $delay,
+                'wildcard' => $batch->wildcard,
+                'covered' => array_fill_keys(array_merge($batch->urls, $remaining), true),
+            ];
+        }
+    }
+
+    private function queuePagePurges(array $siteUris): void
+    {
+        // The final clear includes the edited pages again, plus their dependants.
+        $job = $this->currentQueueJob();
+        $work = $job instanceof RefreshCacheJob ? ($this->refreshWork[$job] ?? null) : null;
+        if ($work === null) {
+            CachePurgerHelper::addPurgerJob($siteUris, 'purgeUrisWithProgress');
+            return;
+        }
+
+        $delay = (int) ceil($work['until'] - $this->now());
+        $ready = $delayed = [];
+        foreach ($siteUris as $siteUri) {
+            if (is_array($siteUri)) {
+                $siteUri = new SiteUriModel($siteUri);
+            }
+            $url = $siteUri->getUrl();
+            if (isset($work['covered'][$url])) {
+                continue;
+            }
+            if ($delay > 0 && PurgeBatcher::isWildcard($url) === $work['wildcard']) {
+                $delayed[] = ['siteId' => $siteUri->siteId, 'uri' => $siteUri->uri];
+            } else {
+                $ready[] = $siteUri;
+            }
+        }
+
+        // An existing driver job can take any pending rows, so delay inserting them.
+        if ($delayed) {
+            Queue::push(
+                job: new BunnyPurgeJob(['pendingSiteUris' => $delayed]),
+                priority: Blitz::$plugin->settings->driverJobPriority,
+                delay: $delay,
+                queue: Blitz::$plugin->queue,
+            );
+        }
+        CachePurgerHelper::addPurgerJob($ready, 'purgeUrisWithProgress');
     }
 
     public function test(): bool
@@ -430,8 +494,8 @@ class BunnyPurger extends BaseCachePurger
         );
     }
 
-    /** Returns the retry delay, or null on success. */
-    private function sendBatch(ClientInterface $client, Uri $endpoint, array $headers, bool $native, PurgeBatch $batch, int $attempt): ?int
+    /** @return array{int, bool}|null Retry delay and whether Bunny rate-limited the batch, or null on success. */
+    private function sendBatch(ClientInterface $client, Uri $endpoint, array $headers, bool $native, PurgeBatch $batch, int $attempt): ?array
     {
         $options = ['headers' => $headers, 'allow_redirects' => false, 'http_errors' => true];
         if ($native) {
@@ -453,7 +517,8 @@ class BunnyPurger extends BaseCachePurger
         return null;
     }
 
-    private function retryDelay(GuzzleException $exception, PurgeBatch $batch, int $attempt): int
+    /** @return array{int, bool} */
+    private function retryDelay(GuzzleException $exception, PurgeBatch $batch, int $attempt): array
     {
         $response = $exception instanceof RequestException ? $exception->getResponse() : null;
         $status = $response?->getStatusCode();
@@ -487,7 +552,7 @@ class BunnyPurger extends BaseCachePurger
             'seconds' => $delay,
         ], Logger::LEVEL_WARNING);
 
-        return $delay;
+        return [$delay, $status === 429];
     }
 
     /** @return array{Uri, array<string, string>} */

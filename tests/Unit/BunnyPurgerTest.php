@@ -156,9 +156,9 @@ it('finishes explicit inline work, including deferred URLs and a retry on each b
         ->and($progress)->toBe([[0, 16], [15, 16], [16, 16]])->and($this->purger->waits)->toBe([45, 30, 30])->and($this->jobs)->toBeEmpty();
 });
 
-it('lets Blitz finish its refresh when purging the changed pages fails or has to wait', function(array $responses, int $pages, int $sent, array $queued) {
-    $urls = array_map(fn($i) => sprintf('https://example.test/%04d%s', $i, $pages === 1601 ? '' : '/'), range(1, $pages));
-    $db = blitzDb([
+function refreshTables(): array
+{
+    return [
         'elements_sites' => 'elementId INT, siteId INT, uri VARCHAR(255)',
         'blitz_caches' => 'id INT, siteId INT, uri VARCHAR(255)',
         'blitz_elementcaches' => 'cacheId INT, elementId INT, siteId INT',
@@ -166,7 +166,12 @@ it('lets Blitz finish its refresh when purging the changed pages fails or has to
         'blitz_elementqueries' => 'id INT, type VARCHAR(255), params TEXT',
         'blitz_elementquerycaches' => 'cacheId INT, queryId INT',
         'blitz_elementquerysources' => 'queryId INT, sourceId INT',
-    ]);
+    ];
+}
+
+it('lets Blitz finish its refresh when purging the changed pages fails or has to wait', function(array $responses, int $pages, int $sent, array $queued) {
+    $urls = array_map(fn($i) => sprintf('https://example.test/%04d%s', $i, $pages === 1601 ? '' : '/'), range(1, $pages));
+    $db = blitzDb(refreshTables());
     $db->createCommand()->batchInsert('elements_sites', ['elementId', 'siteId', 'uri'], array_map(fn($url) => [1, 1, $url], $urls))->execute();
     // The home page lists the changed entry, so it is found only after the inline purge.
     $db->createCommand()->insert('blitz_caches', ['id' => 7, 'siteId' => 1, 'uri' => 'https://example.test/home'])->execute();
@@ -202,6 +207,64 @@ it('lets Blitz finish its refresh when purging the changed pages fails or has to
     '151 trailing-slash pages' => [[], 151, 15, [[BunnyPurgeJob::class, 30, 0, 136, 0]]],
     '1,601 plain pages' => [[], 1601, 100, [[BunnyPurgeJob::class, 20, 0, 1501, 0]]],
 ]);
+
+it('respects an early failure when the same refresh queues changed and dependent pages', function(int $status, int $attempts, string $suffix) {
+    $db = blitzDb(refreshTables() + driverTables());
+    $changed = 'https://example.test/a' . $suffix;
+    $related = 'https://example.test/b' . $suffix;
+    $otherBucket = 'https://example.test/c' . ($suffix === '' ? '/' : '');
+    $db->createCommand()->insert('elements_sites', ['elementId' => 1, 'siteId' => 1, 'uri' => $changed])->execute();
+    foreach ([$related, $otherBucket] as $index => $url) {
+        $db->createCommand()->insert('blitz_caches', ['id' => $index + 1, 'siteId' => 1, 'uri' => $url])->execute();
+        $db->createCommand()->insert('blitz_elementcaches', ['cacheId' => $index + 1, 'elementId' => 1, 'siteId' => 1])->execute();
+    }
+    Blitz::$plugin->settings->refreshMode = SettingsModel::REFRESH_MODE_CLEAR;
+    Blitz::$plugin->settings->cachingEnabled = true;
+    Blitz::$plugin->settings->maxRetryAttempts = $attempts;
+    Blitz::$plugin->set('refreshCache', new RefreshCacheService());
+    Blitz::$plugin->set('clearCache', $this->createMock(ClearCacheService::class));
+    Blitz::$plugin->set('cachePurger', $this->purger);
+    $tags = $this->createMock(CacheTagsService::class);
+    $tags->method('getCacheIds')->willReturnCallback(function() {
+        $this->purger->time = 7;
+        return [];
+    });
+    Blitz::$plugin->set('cacheTags', $tags);
+    $data = new RefreshDataModel();
+    $data->addElementId(Entry::class, 1);
+    $this->http->append(new Response($status, ['Retry-After' => '120']), ...array_fill(0, 4, new Response(200)));
+    $sent = fn() => array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'][0], $this->requests);
+    $queue = Blitz::$plugin->queue;
+    Craft::$app = ($this->craftApp)($db);
+    try {
+        (new RefreshCacheJob(['data' => $data->data]))->execute($queue);
+        if ($status === 400) {
+            expect($this->jobs)->toHaveCount(2)
+                ->and(fn() => $this->jobs[0]->job->execute($queue))->toThrow(PurgeException::class, 'status 400');
+            $this->jobs[1]->job->execute($queue);
+            expect($sent())->toBe([$changed, $related, $otherBucket]);
+            return;
+        }
+        expect(array_column($this->jobs, 'delay'))->toBe([$attempts === 1 ? 0 : 120, 113, 0])
+            ->and($this->purger->waits)->toBeEmpty();
+        $this->jobs[2]->job->execute($queue);
+        expect($sent())->toBe([$changed, $otherBucket]);
+        if ($attempts === 1) {
+            expect(fn() => $this->jobs[0]->job->execute($queue))->toThrow(PurgeException::class, 'gave up');
+        }
+        $this->purger->time = 120;
+        if ($attempts > 1) {
+            $this->jobs[0]->job->execute($queue);
+        }
+        unserialize(serialize($this->jobs[1]->job))->execute($queue);
+        expect($this->jobs[3]->job)->toBeInstanceOf(DriverJob::class);
+        $this->jobs[3]->job->execute($queue);
+        expect($sent())->toBe($attempts === 1 ? [$changed, $otherBucket, $related] : [$changed, $otherBucket, $changed, $related])
+            ->and($this->jobs)->toHaveCount(4);
+    } finally {
+        Craft::$app = null;
+    }
+})->with([[429, 2, ''], [429, 2, '/'], [429, 1, ''], [400, 2, '']]);
 
 it('passes a failure inside another queue job on to a purge job that reports it', function(?string $apiKey, array $responses) {
     $this->purger->apiKey = $apiKey;

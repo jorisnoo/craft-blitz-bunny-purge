@@ -3,7 +3,9 @@
 namespace Noo\CraftBlitzBunnyPurge;
 
 use putyourlightson\blitz\Blitz;
+use putyourlightson\blitz\helpers\CachePurgerHelper;
 use putyourlightson\blitz\jobs\PurgeSiteJob;
+use putyourlightson\blitz\models\SiteUriModel;
 
 /**
  * Runs a queued site purge, and continues any Bunny purge: the URLs to send,
@@ -22,6 +24,9 @@ class BunnyPurgeJob extends PurgeSiteJob
     /** @var array{message: string, code: int}|null Terminal failure from another job. */
     public ?array $failure = null;
 
+    /** @var array[] Pages to submit to Blitz once the rate limit expires. */
+    public array $pendingSiteUris = [];
+
     public function execute($queue): void
     {
         if ($this->failure !== null) {
@@ -32,6 +37,12 @@ class BunnyPurgeJob extends PurgeSiteJob
 
         // Nothing is left to send to Bunny once another purger is selected.
         if (!$purger instanceof BunnyPurger) {
+            return;
+        }
+
+        if ($this->pendingSiteUris) {
+            $pages = array_map(static fn(array $page) => new SiteUriModel($page), $this->pendingSiteUris);
+            CachePurgerHelper::addPurgerJob($pages, 'purgeUrisWithProgress');
             return;
         }
 
