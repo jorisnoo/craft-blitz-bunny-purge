@@ -400,6 +400,52 @@ it('keeps a separate page purge when Blitz groups it with a rejected URL', funct
     }
 });
 
+it('keeps every unsent page in one failed job when Bunny rejects the key', function(int $sent) {
+    $this->purger->apiUrl = 'https://api.bunny.net/purge';
+    Blitz::$plugin->set('cachePurger', $this->purger);
+    $urls = array_map(fn($i) => "https://example.test/$i", range(1, 40));
+    $requested = function(): array {
+        return array_map(function($tx) {
+            parse_str($tx['request']->getUri()->getQuery(), $query);
+            return $query['url'];
+        }, $this->requests);
+    };
+    $queue = Blitz::$plugin->queue;
+    Craft::$app = ($this->craftApp)(blitzDb(driverTables()));
+    try {
+        $this->purger->purgeUris(array_map(fn($url) => new SiteUriModel(['siteId' => 1, 'uri' => $url]), $urls));
+        $this->http->append(...array_fill(0, $sent, new Response(200)));
+        $this->http->append(new Response(401), new Response(401));
+        $this->jobs[0]->job->execute($queue);
+        expect($this->jobs)->toHaveCount(2);
+        $payload = serialize($this->jobs[1]->job);
+        expect(fn() => unserialize($payload)->execute($queue))->toThrow(PurgeException::class, 'status 401')
+            ->and($this->jobs)->toHaveCount(2);
+
+        // Craft retries the one failed job after the key is corrected.
+        $this->purger->apiKey = 'corrected';
+        $before = count($this->requests);
+        $this->http->append(...array_fill(0, 40 - $sent, new Response(200)));
+        unserialize($payload)->execute($queue);
+        expect(array_slice($requested(), $before))->toBe(array_slice($urls, $sent))
+            ->and($this->jobs)->toHaveCount(2);
+    } finally {
+        Craft::$app = null;
+    }
+})->with(['from the first page' => 0, 'partway through' => 3]);
+
+it('hands over only the unsent pages when the key stops working during a purge job', function() {
+    $urls = ['https://example.test/a', 'https://example.test/b', 'https://example.test/c'];
+    $tail = ['https://example.test/d'];
+    $this->http->append(new Response(200), new Response(401), new Response(401));
+    $run = fn(array $work) => $this->purger->resumeBunnyPurge($work, static function() {});
+    $run(['urls' => $urls, 'attempt' => 0, 'tail' => $tail]);
+    expect($this->jobs)->toHaveCount(1)
+        ->and($this->jobs[0]->job->work)->toBe(['urls' => [$urls[1], $urls[2], ...$tail], 'attempt' => 0, 'tail' => []])
+        ->and(fn() => $run($this->jobs[0]->job->work))->toThrow(PurgeException::class, 'status 401')
+        ->and($this->jobs)->toHaveCount(1);
+});
+
 it('paces unsent batches, deferred URLs and the tail after the last allowed attempt', function() {
     $urls = array_map(fn($i) => "https://example.test/$i/", range(1, 16));
     $tail = ['https://example.test/other'];
