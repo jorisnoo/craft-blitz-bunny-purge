@@ -6,8 +6,9 @@ use putyourlightson\blitz\Blitz;
 use putyourlightson\blitz\jobs\PurgeSiteJob;
 
 /**
- * Continues a queued Bunny purge: the URLs to send, the retry attempt of the
- * first batch and the unattempted tail.
+ * Runs a queued site purge, and continues any Bunny purge: the URLs to send,
+ * the retry attempt of the first batch and the unattempted tail. Queued page
+ * purges start in Blitz's driver job, which decides when they may run.
  *
  * Since Blitz 5.16, `DriverJob` carries no payload, and Blitz cancels pending
  * purges by releasing jobs that are a `PurgeSiteJob`, which carry their own

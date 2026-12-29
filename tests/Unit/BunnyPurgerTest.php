@@ -19,6 +19,7 @@ use Noo\CraftBlitzBunnyPurge\PurgeException;
 use putyourlightson\blitz\Blitz;
 use putyourlightson\blitz\helpers\CacheGeneratorHelper;
 use putyourlightson\blitz\helpers\CachePurgerHelper;
+use putyourlightson\blitz\helpers\DriverQueueHelper;
 use putyourlightson\blitz\jobs\DriverJob;
 use putyourlightson\blitz\jobs\RefreshCacheJob;
 use putyourlightson\blitz\models\RefreshDataModel;
@@ -80,7 +81,10 @@ beforeEach(function() {
         $mutex = $this->createMock(\yii\mutex\Mutex::class);
         $mutex->method('acquire')->willReturn(true);
         $app = $this->getMockBuilder(\craft\console\Application::class)->disableOriginalConstructor()
-            ->onlyMethods(['getDb', 'getMutex', 'getI18n', 'getElements'])->getMock();
+            ->onlyMethods(['getDb', 'getMutex', 'getI18n', 'getElements', 'getConfig'])->getMock();
+        $config = $this->createMock(\craft\services\Config::class);
+        $config->method('getGeneral')->willReturn(new \craft\config\GeneralConfig());
+        $app->method('getConfig')->willReturn($config);
         $app->method('getDb')->willReturn($db);
         $app->method('getMutex')->willReturn($mutex);
         $app->method('getI18n')->willReturn($i18n);
@@ -226,6 +230,43 @@ it('leaves the rest to the next job when responses are slow', function() {
     expect($this->requests)->toHaveCount(2)->and($this->jobs)->toHaveCount(1)->and($this->jobs[0]->delay)->toBe(0)
         ->and($this->jobs[0]->job->work)->toBe(['urls' => [$urls[2]], 'attempt' => 0, 'tail' => ['https://example.test/d']]);
 });
+
+it('leaves the order of queued page purges to Blitz, which purges expired pages only once they are regenerated', function(int $refreshMode, array $sentWhileGenerating, array $jobs) {
+    Blitz::$plugin->settings->refreshMode = $refreshMode;
+    Blitz::$plugin->set('cachePurger', $this->purger);
+    $db = blitzDb([
+        'blitz_queuesiteuris' => 'id INT AUTO_INCREMENT PRIMARY KEY, siteId INT, uri TEXT, uriHash CHAR(32)',
+        'blitz_driverqueue' => 'id INT AUTO_INCREMENT PRIMARY KEY, siteUriId INT, driverId VARCHAR(255), driverMethod VARCHAR(255), priority INT, revision CHAR(36)',
+    ]);
+    $urls = ['https://example.test/a', 'https://example.test/b'];
+    $pages = array_map(fn($url) => new SiteUriModel(['siteId' => 1, 'uri' => $url]), $urls);
+    // The first request fails, so the retry and the rest move to the plugin's own purge jobs.
+    $this->http->append(new Response(503), new Response(200), new Response(200));
+    $sent = fn() => array_map(fn($tx) => json_decode((string) $tx['request']->getBody(), true)['urls'][0], $this->requests);
+    Craft::$app = ($this->craftApp)($db);
+    try {
+        // Blitz queues the generation of the pages before their purge.
+        DriverQueueHelper::add(CacheGeneratorHelper::DRIVER_ID, 'generateUrisWithProgress', $pages);
+        $this->purger->purgeUris($pages);
+        expect($this->jobs)->toHaveCount(1)->and($this->jobs[0]->job)->toBeInstanceOf(DriverJob::class)
+            ->and($this->jobs[0]->job->driverId)->toBe(CachePurgerHelper::DRIVER_ID)->and($this->jobs[0]->job->driverMethod)->toBe('purgeUrisWithProgress');
+        // A second worker takes the purge job while the first is still generating.
+        $this->jobs[0]->job->execute(Blitz::$plugin->queue);
+        expect($sent())->toBe($sentWhileGenerating);
+        // Generation has finished.
+        DriverQueueHelper::clear(CacheGeneratorHelper::DRIVER_ID);
+        for ($i = 1; $i < count($this->jobs); $i++) {
+            $this->jobs[$i]->job->execute(Blitz::$plugin->queue);
+        }
+    } finally {
+        Craft::$app = null;
+    }
+    expect($sent())->toBe([$urls[0], $urls[0], $urls[1]])->and(array_map(fn($e) => get_class($e->job), $this->jobs))->toBe($jobs)
+        ->and($this->purger->waits)->toBeEmpty();
+})->with([
+    'expire and regenerate' => [SettingsModel::REFRESH_MODE_EXPIRE_AND_GENERATE, [], [DriverJob::class, DriverJob::class, BunnyPurgeJob::class, BunnyPurgeJob::class]],
+    'clear and regenerate' => [SettingsModel::REFRESH_MODE_CLEAR_AND_GENERATE, ['https://example.test/a'], [DriverJob::class, BunnyPurgeJob::class, BunnyPurgeJob::class]],
+]);
 
 it('does not transfer a queued retry attempt to an unattempted batch', function() {
     $urls = ['https://example.test/a', 'https://example.test/b'];

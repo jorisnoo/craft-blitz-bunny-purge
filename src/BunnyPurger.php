@@ -16,6 +16,7 @@ use GuzzleHttp\Psr7\Uri;
 use putyourlightson\blitz\Blitz;
 use putyourlightson\blitz\drivers\purgers\BaseCachePurger;
 use putyourlightson\blitz\events\RefreshCacheEvent;
+use putyourlightson\blitz\helpers\CachePurgerHelper;
 use putyourlightson\blitz\helpers\SiteUriHelper;
 use yii\log\Logger;
 use yii\queue\JobInterface;
@@ -111,6 +112,11 @@ class BunnyPurger extends BaseCachePurger
         $this->purgeUrlsQueued($this->getSitePurgeUrls($site), $setProgressHandler, $queue);
     }
 
+    /**
+     * When `$queue` is true, the pages join Blitz's pending purge work. While
+     * Blitz serves the old pages until they are regenerated, it holds that
+     * work back until then, so Bunny cannot cache an old page again.
+     */
     public function purgeUris(array $siteUris, ?callable $setProgressHandler = null, bool $queue = true): void
     {
         $event = new RefreshCacheEvent(['siteUris' => $siteUris]);
@@ -119,7 +125,12 @@ class BunnyPurger extends BaseCachePurger
             return;
         }
 
-        $this->purgeUrlsQueued(SiteUriHelper::getUrlsFromSiteUris($event->siteUris), $setProgressHandler, $queue);
+        if ($queue) {
+            CachePurgerHelper::addPurgerJob($event->siteUris, 'purgeUrisWithProgress');
+        } else {
+            $this->purgeUrlsQueued(SiteUriHelper::getUrlsFromSiteUris($event->siteUris), $setProgressHandler, false);
+        }
+
         if ($this->hasEventHandlers(self::EVENT_AFTER_PURGE_CACHE)) {
             $this->trigger(self::EVENT_AFTER_PURGE_CACHE, $event);
         }
