@@ -16,8 +16,13 @@ use GuzzleHttp\Psr7\Uri;
 use putyourlightson\blitz\Blitz;
 use putyourlightson\blitz\drivers\purgers\BaseCachePurger;
 use putyourlightson\blitz\events\RefreshCacheEvent;
+use putyourlightson\blitz\helpers\CachePurgerHelper;
 use putyourlightson\blitz\helpers\SiteUriHelper;
+use putyourlightson\blitz\jobs\RefreshCacheJob;
+use putyourlightson\blitz\models\SiteUriModel;
+use WeakMap;
 use yii\log\Logger;
+use yii\queue\JobInterface;
 
 class BunnyPurger extends BaseCachePurger
 {
@@ -33,6 +38,12 @@ class BunnyPurger extends BaseCachePurger
 
     public const REQUEST_TIMEOUT = 30;
 
+    /**
+     * Seconds a queue job keeps sending before it leaves the rest to the next
+     * job, so slow responses cannot use up the job's time limit.
+     */
+    public const QUEUE_JOB_SECONDS = 30;
+
     /** @deprecated Use $batchSize instead. */
     public const API_URL_LIMIT = self::DEFAULT_BATCH_SIZE;
 
@@ -43,6 +54,9 @@ class BunnyPurger extends BaseCachePurger
     public ?string $authType = 'access_key';
 
     public int|string|null $batchSize = self::DEFAULT_BATCH_SIZE;
+
+    /** @var WeakMap<RefreshCacheJob, array{until: float, wildcard: bool, covered: array<string, true>}>|null */
+    private ?WeakMap $refreshWork = null;
 
     public static function displayName(): string
     {
@@ -104,6 +118,11 @@ class BunnyPurger extends BaseCachePurger
         $this->purgeUrlsQueued($this->getSitePurgeUrls($site), $setProgressHandler, $queue);
     }
 
+    /**
+     * When `$queue` is true, the pages join Blitz's pending purge work. While
+     * Blitz serves the old pages until they are regenerated, it holds that
+     * work back until then, so Bunny cannot cache an old page again.
+     */
     public function purgeUris(array $siteUris, ?callable $setProgressHandler = null, bool $queue = true): void
     {
         $event = new RefreshCacheEvent(['siteUris' => $siteUris]);
@@ -112,7 +131,12 @@ class BunnyPurger extends BaseCachePurger
             return;
         }
 
-        $this->purgeUrlsQueued(SiteUriHelper::getUrlsFromSiteUris($event->siteUris), $setProgressHandler, $queue);
+        if ($queue) {
+            $this->queuePagePurges($event->siteUris);
+        } else {
+            $this->purgeUrlsQueued(SiteUriHelper::getUrlsFromSiteUris($event->siteUris), $setProgressHandler, false);
+        }
+
         if ($this->hasEventHandlers(self::EVENT_AFTER_PURGE_CACHE)) {
             $this->trigger(self::EVENT_AFTER_PURGE_CACHE, $event);
         }
@@ -123,10 +147,35 @@ class BunnyPurger extends BaseCachePurger
         $this->purgeUrls(SiteUriHelper::getUrlsFromSiteUris($siteUris), $setProgressHandler);
     }
 
-    /** @param string[] $urls */
+    /**
+     * Purges the URLs before returning: waits for rate limits and retries, and
+     * throws on failure.
+     *
+     * Inside a queue job it neither waits nor throws. Blitz calls this from its
+     * refresh job before it looks up the other pages to refresh, and from its
+     * driver job. The call sends what one run allows and leaves the rest, the
+     * retries and any failure to a BunnyPurgeJob.
+     *
+     * @param string[] $urls
+     */
     public function purgeUrls(array $urls, ?callable $setProgressHandler = null): void
     {
-        $this->runBatches($urls, $setProgressHandler, false);
+        if ($this->currentQueueJob() === null) {
+            $this->runBatches($urls, $setProgressHandler, false);
+
+            return;
+        }
+
+        try {
+            $this->runBatches($urls, $setProgressHandler, true);
+        } catch (PurgeException $exception) {
+            // The purge job repeats only the failed request, so the queue shows
+            // the failure and can retry it once the cause is fixed.
+            Blitz::$plugin->log('Bunny CDN purge failed; passing it to a purge job. {error}', [
+                'error' => $exception->getMessage(),
+            ], Logger::LEVEL_WARNING);
+            $this->queuePurgeJob($exception->batch->urls ?? $urls, $exception->retryAfter);
+        }
     }
 
     /** Called by BunnyPurgeJob. */
@@ -150,34 +199,44 @@ class BunnyPurger extends BaseCachePurger
         if ($progress !== null) {
             $progress($count, $total, $label);
         }
+        $deadline = $queued ? $this->now() + self::QUEUE_JOB_SECONDS : null;
 
         while (true) {
             foreach ($plan->batches as $index => $batch) {
+                if ($deadline !== null && $this->now() >= $deadline) {
+                    $this->queuePurgeJob($plan->urlsFrom($index), 0, $attempt, array_merge($plan->deferred, $tail));
+                    return;
+                }
+
                 while (true) {
                     try {
-                        $options = ['headers' => $headers, 'allow_redirects' => false, 'http_errors' => true];
-                        if ($native) {
-                            // The nested URL is data, including any existing percent escapes.
-                            $uri = Uri::withQueryValue($endpoint, 'url', rawurlencode($batch->urls[0]));
-                        } else {
-                            $uri = $endpoint;
-                            $options['json'] = ['urls' => $batch->urls];
-                        }
-                        $response = $client->request('POST', $uri, $options);
-                        if (intdiv($response->getStatusCode(), 100) !== 2) {
-                            throw new PurgeException('Bunny CDN purge returned HTTP ' . $response->getStatusCode());
-                        }
-                        break;
-                    } catch (GuzzleException $exception) {
-                        $delay = $this->retryDelay($exception, $batch, $attempt);
-                        ++$attempt;
+                        $retry = $this->sendBatch($client, $endpoint, $headers, $native, $batch, $attempt);
+                    } catch (PurgeException $exception) {
+                        $exception->batch = $batch;
+                        // Blitz may have combined several independent purges in this run.
                         if ($queued) {
                             $remaining = array_merge($plan->urlsFrom($index + 1), $plan->deferred, $tail);
-                            $this->queuePurgeJob($batch->urls, $delay, $attempt, $remaining);
-                            return;
+                            $this->rememberRefreshWork($batch, $remaining, $exception->retryAfter);
+                            if ($remaining) {
+                                $this->queuePurgeJob($remaining, max($exception->retryAfter, PurgeBatcher::pacingSeconds(true)));
+                            }
                         }
-                        $this->waitForRefill($delay);
+                        throw $exception;
                     }
+                    if ($retry === null) {
+                        break;
+                    }
+                    [$delay, $rateLimited] = $retry;
+                    ++$attempt;
+                    if ($queued) {
+                        $remaining = array_merge($plan->urlsFrom($index + 1), $plan->deferred, $tail);
+                        if ($rateLimited) {
+                            $this->rememberRefreshWork($batch, $remaining, $delay);
+                        }
+                        $this->queuePurgeJob($batch->urls, $delay, $attempt, $remaining);
+                        return;
+                    }
+                    $this->waitForRefill($delay);
                 }
 
                 $attempt = 0;
@@ -209,6 +268,75 @@ class BunnyPurger extends BaseCachePurger
         while (($seconds = sleep($seconds)) > 0) {
             // Resume the unslept interval if the process received a signal.
         }
+    }
+
+    protected function now(): float
+    {
+        return microtime(true);
+    }
+
+    private function currentQueueJob(): ?JobInterface
+    {
+        foreach (debug_backtrace(DEBUG_BACKTRACE_PROVIDE_OBJECT | DEBUG_BACKTRACE_IGNORE_ARGS) as $frame) {
+            if ($frame['function'] === 'execute' && ($frame['object'] ?? null) instanceof JobInterface) {
+                return $frame['object'];
+            }
+        }
+
+        return null;
+    }
+
+    /** @param string[] $remaining */
+    private function rememberRefreshWork(PurgeBatch $batch, array $remaining, int $delay): void
+    {
+        $job = $this->currentQueueJob();
+        if ($job instanceof RefreshCacheJob) {
+            $this->refreshWork ??= new WeakMap();
+            $this->refreshWork[$job] = [
+                'until' => $this->now() + $delay,
+                'wildcard' => $batch->wildcard,
+                'covered' => array_fill_keys(array_merge($batch->urls, $remaining), true),
+            ];
+        }
+    }
+
+    private function queuePagePurges(array $siteUris): void
+    {
+        // The final clear includes the edited pages again, plus their dependants.
+        $job = $this->currentQueueJob();
+        $work = $job instanceof RefreshCacheJob ? ($this->refreshWork[$job] ?? null) : null;
+        if ($work === null) {
+            CachePurgerHelper::addPurgerJob($siteUris, 'purgeUrisWithProgress');
+            return;
+        }
+
+        $delay = (int) ceil($work['until'] - $this->now());
+        $ready = $delayed = [];
+        foreach ($siteUris as $siteUri) {
+            if (is_array($siteUri)) {
+                $siteUri = new SiteUriModel($siteUri);
+            }
+            $url = $siteUri->getUrl();
+            if (isset($work['covered'][$url])) {
+                continue;
+            }
+            if ($delay > 0 && PurgeBatcher::isWildcard($url) === $work['wildcard']) {
+                $delayed[] = ['siteId' => $siteUri->siteId, 'uri' => $siteUri->uri];
+            } else {
+                $ready[] = $siteUri;
+            }
+        }
+
+        // An existing driver job can take any pending rows, so delay inserting them.
+        if ($delayed) {
+            Queue::push(
+                job: new BunnyPurgeJob(['pendingSiteUris' => $delayed]),
+                priority: Blitz::$plugin->settings->driverJobPriority,
+                delay: $delay,
+                queue: Blitz::$plugin->queue,
+            );
+        }
+        CachePurgerHelper::addPurgerJob($ready, 'purgeUrisWithProgress');
     }
 
     public function test(): bool
@@ -365,7 +493,31 @@ class BunnyPurger extends BaseCachePurger
         );
     }
 
-    private function retryDelay(GuzzleException $exception, PurgeBatch $batch, int $attempt): int
+    /** @return array{int, bool}|null Retry delay and whether Bunny rate-limited the batch, or null on success. */
+    private function sendBatch(ClientInterface $client, Uri $endpoint, array $headers, bool $native, PurgeBatch $batch, int $attempt): ?array
+    {
+        $options = ['headers' => $headers, 'allow_redirects' => false, 'http_errors' => true];
+        if ($native) {
+            // The nested URL is data, including any existing percent escapes.
+            $uri = Uri::withQueryValue($endpoint, 'url', rawurlencode($batch->urls[0]));
+        } else {
+            $uri = $endpoint;
+            $options['json'] = ['urls' => $batch->urls];
+        }
+        try {
+            $response = $client->request('POST', $uri, $options);
+        } catch (GuzzleException $exception) {
+            return $this->retryDelay($exception, $batch, $attempt);
+        }
+        if (intdiv($response->getStatusCode(), 100) !== 2) {
+            throw new PurgeException('Bunny CDN purge returned HTTP ' . $response->getStatusCode());
+        }
+
+        return null;
+    }
+
+    /** @return array{int, bool} */
+    private function retryDelay(GuzzleException $exception, PurgeBatch $batch, int $attempt): array
     {
         $response = $exception instanceof RequestException ? $exception->getResponse() : null;
         $status = $response?->getStatusCode();
@@ -387,7 +539,11 @@ class BunnyPurger extends BaseCachePurger
         $maxAttempts = Blitz::$plugin->settings->maxRetryAttempts;
 
         if ($attempt + 1 >= $maxAttempts) {
-            throw new PurgeException("Bunny CDN purge gave up after {$maxAttempts} attempts, last {$reason}.", 0, $exception);
+            $failure = new PurgeException("Bunny CDN purge gave up after {$maxAttempts} attempts, last {$reason}.", 0, $exception);
+            if ($status === 429) {
+                $failure->retryAfter = $delay;
+            }
+            throw $failure;
         }
 
         Blitz::$plugin->log('Bunny CDN purge {reason}; retrying the batch in {seconds}s.', [
@@ -395,7 +551,7 @@ class BunnyPurger extends BaseCachePurger
             'seconds' => $delay,
         ], Logger::LEVEL_WARNING);
 
-        return $delay;
+        return [$delay, $status === 429];
     }
 
     /** @return array{Uri, array<string, string>} */

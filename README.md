@@ -87,6 +87,8 @@ POST https://api.bunny.net/purge?url=https%3A%2F%2Fexample.com%2Fpage-1
 
 An explicitly configured gateway receives `POST` with a JSON body such as `{"urls":["https://example.com/page-1","https://example.com/page-2"]}`. The gateway batch size is capped at 50 even if configuration bypasses control-panel validation.
 
+Queued page purges join Blitz's pending purge work, so Blitz decides when they start. In the “Expire the cache and regenerate in a queue job” refresh mode, Blitz keeps serving the old page until its replacement exists, and starts the purge only after the pages are regenerated and deployed. Bunny then cannot fetch and cache the old page again. URLs that one run cannot send, and retries, continue in the plugin's own purge jobs.
+
 ### Site Purging
 
 When an entire site is purged, the purger sends the base URL (`https://example.com`) and a wildcard (`https://example.com/*`) instead of enumerating every URL. Purging all sites sends one deduplicated list across sites. Initial jobs, retries and delayed batches use Blitz's own purger job type, so a full refresh can release pending purges on Blitz's supported Craft queue. Already-running requests are not revoked.
@@ -104,7 +106,9 @@ Bunny rate-limits purges per account with a separate token bucket for each purge
 
 Exact and wildcard URLs are kept separate. Compatible gateways receive up to 50 exact or 15 wildcard URLs per request. Each run sends at most 100 exact and 15 wildcard URLs; the rest wait for the buckets to refill. Paths ending in `/`, including paths with a query string, count as wildcard purges, so purging many of them is slow: about 30 per minute.
 
-On `429 Too Many Requests`, the purger honors `Retry-After`, floored to the bucket's refill window and capped at 5 minutes. Server errors and connection failures retry with increasing delays. Only failures of the same batch count toward Blitz's `maxRetryAttempts`. The worker fails on exhausted retries, invalid configuration or a permanent rejection (e.g. `401`). Queued operations schedule remaining work; with `queue: false`, the call waits for pacing and retries and returns only on completion or throws. Use a queue or a long-running CLI process for large purges.
+On `429 Too Many Requests`, the purger honors `Retry-After`, floored to the bucket's refill window and capped at 5 minutes. Server errors and connection failures retry with increasing delays. Only failures of the same batch count toward Blitz's `maxRetryAttempts`. The worker fails on exhausted retries, invalid configuration or a permanent rejection (e.g. `401`). Queued operations schedule remaining work. With `queue: false` outside a queue job, for example `php craft blitz/cache/purge` without `--queue`, the call waits for pacing and retries and returns only on completion or throws. Use a queue or a long-running CLI process for large purges.
+
+Blitz also purges with `queue: false` inside its own queue jobs. Its refresh job purges the changed pages before it looks up the other pages that show them. Inside a queue job the purger does not wait or throw. It sends what one run allows and leaves the rest, the retries and any failure to a purge job. A Bunny outage or a rejected key then fails that purge job and not the cache refresh. The purge job repeats only the failed request. Once the cause is fixed, retry the failed job in Craft's queue to purge its pages. No queue job starts a purge request after its first 30 seconds; a following purge job sends what is left.
 
 Purge requests time out after 30 seconds (10 seconds to connect).
 
