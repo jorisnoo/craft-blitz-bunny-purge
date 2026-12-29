@@ -18,5 +18,7 @@ analyse:
 test:
     bash scripts/with-test-mysql.sh vendor/bin/pest
 
-# Check the package using a temporary MySQL database for the tests
+# Run the checks GitHub runs, with the installed dependencies
 verify: analyse test
+    composer validate --no-check-publish --no-plugins
+    composer audit --no-plugins
