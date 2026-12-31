@@ -4,7 +4,7 @@ Read `README.md` for this project’s purpose and usage. Follow the existing cod
 
 ## Checks
 
-Before opening a pull request, run `just verify` on the clean commit you will push. It runs the checks GitHub runs, on the installed PHP and dependency versions. GitHub skips its own tests on a pull request once a maintainer has reported that pass as the `local/just-verify` commit status. `main`, release pull requests and Dependabot always run the full set on GitHub.
+Run the affected tests and relevant lint checks before opening or updating a pull request. For workflow-only changes, lint and check the changed jobs. GitHub runs the full suite on pull requests and pushes to `main`. Check its results on the current commit before merging. Use `just verify` for a full local run when needed. Keep the release checks below.
 
 ## Releases
 

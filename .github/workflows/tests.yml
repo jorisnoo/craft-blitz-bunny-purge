@@ -9,42 +9,7 @@ permissions:
   contents: read
 
 jobs:
-  verification:
-    name: Check local result
-    # Release pull requests always run every supported version before the tag exists.
-    if: >-
-      github.event_name == 'pull_request' &&
-      !startsWith(github.head_ref, 'release') &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      (github.event.pull_request.user.login == 'duskpilot' || github.event.pull_request.user.login == 'jorisnoo') &&
-      (github.actor == 'duskpilot' || github.actor == 'jorisnoo')
-    permissions:
-      statuses: read
-    runs-on: ubuntu-slim
-    timeout-minutes: 2
-    outputs:
-      verified: ${{ steps.lookup.outputs.verified }}
-    steps:
-      - id: lookup
-        env:
-          GH_TOKEN: ${{ github.token }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          # Statuses are newest first. A push can reach Actions just before its status.
-          for delay in 0 3; do
-            sleep "$delay"
-            if gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/statuses" |
-              jq -e 'first(.[] | select(.context == "local/just-verify")) |
-                .state == "success" and (.creator.login == "duskpilot" or .creator.login == "jorisnoo")' >/dev/null; then
-              echo "verified=true" >> "$GITHUB_OUTPUT"
-              exit 0
-            fi
-          done
-          echo "No trusted pass for $HEAD_SHA. Running hosted tests."
-
   tests:
-    needs: verification
-    if: ${{ !cancelled() && needs.verification.outputs.verified != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -70,11 +35,10 @@ jobs:
   required:
     name: Package checks
     runs-on: ubuntu-latest
-    needs: [verification, tests]
+    needs: tests
     if: ${{ always() }}
     steps:
-      - name: Require the tests or a trusted local pass
+      - name: Require all test jobs to pass
         env:
           RESULT: ${{ needs.tests.result }}
-          VERIFIED: ${{ needs.verification.outputs.verified }}
-        run: test "$RESULT" = success || { test "$RESULT" = skipped && test "$VERIFIED" = true; }
+        run: test "$RESULT" = success
